@@ -880,6 +880,187 @@ class OutsideTextDetector:
         return distance <= threshold
 
 
+def extract_text_with_google_cloud_vision(
+    images: list[Image.Image],
+    api_key: str | None = None,
+    verbose: bool = False,
+) -> list[str]:
+    """Extract text from crop images using Google Cloud Vision REST API.
+
+    Uses the annotate images endpoint with DOCUMENT_TEXT_DETECTION / TEXT_DETECTION.
+    Supports either an API Key (via google_api_key/GOOGLE_API_KEY) or
+    GOOGLE_APPLICATION_CREDENTIALS.
+    """
+    import base64
+    import io
+    import json
+    import os
+    import requests
+
+    if not images:
+        return []
+
+    resolved_api_key = (
+        api_key
+        or os.environ.get("GOOGLE_VISION_API_KEY")
+        or os.environ.get("GOOGLE_API_KEY")
+        or ""
+    ).strip()
+
+    log_message(
+        f"[Google Cloud Vision] Processing {len(images)} crops with Google Vision OCR...",
+        always_print=True,
+    )
+
+    if not resolved_api_key:
+        # Check if service account is provided
+        sa_creds = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
+        if not sa_creds:
+            log_message(
+                "[Google Cloud Vision Error] API key tidak ditemukan! "
+                "Silakan masukkan Google API Key di pengaturan (google_api_key) atau set env GOOGLE_API_KEY.",
+                always_print=True,
+            )
+            return ["[OCR FAILED: Missing Google Vision API Key]"] * len(images)
+
+    results = []
+    # Process in batches of up to 16 images per request
+    batch_size = 16
+    for i in range(0, len(images), batch_size):
+        chunk = images[i : i + batch_size]
+        requests_payload = []
+        for img in chunk:
+            buf = io.BytesIO()
+            img.convert("RGB").save(buf, format="JPEG", quality=90)
+            b64_str = base64.b64encode(buf.getvalue()).decode("utf-8")
+            requests_payload.append(
+                {
+                    "image": {"content": b64_str},
+                    "features": [
+                        {"type": "DOCUMENT_TEXT_DETECTION"}
+                    ],
+                }
+            )
+
+        url = f"https://vision.googleapis.com/v1/images:annotate?key={resolved_api_key}"
+        try:
+            resp = requests.post(
+                url,
+                headers={"Content-Type": "application/json"},
+                json={"requests": requests_payload},
+                timeout=45,
+            )
+            if resp.status_code != 200:
+                log_message(
+                    f"[Google Cloud Vision Error] HTTP {resp.status_code}: {resp.text}",
+                    always_print=True,
+                )
+                results.extend(["[OCR FAILED]"] * len(chunk))
+                continue
+
+            resp_data = resp.json()
+            for item in resp_data.get("responses", []):
+                error_obj = item.get("error")
+                if error_obj:
+                    log_message(
+                        f"[Google Cloud Vision Error] {error_obj.get('message')}",
+                        always_print=True,
+                    )
+                    results.append("[OCR FAILED]")
+                    continue
+
+                full_annotation = item.get("fullTextAnnotation")
+                if full_annotation and full_annotation.get("text"):
+                    results.append(full_annotation["text"].strip())
+                elif item.get("textAnnotations"):
+                    results.append(item["textAnnotations"][0].get("description", "").strip())
+                else:
+                    results.append("")
+        except Exception as e:
+            log_message(f"[Google Cloud Vision Exception] {e}", always_print=True)
+            results.extend(["[OCR FAILED]"] * len(chunk))
+
+    return results
+
+
+def extract_text_with_remote_ocr(
+    images: list[Image.Image],
+    remote_url: str | None = None,
+    source_language: str | None = "Auto",
+    verbose: bool = False,
+) -> list[str]:
+    """Extract text from crop images using a remote GPU OCR server (e.g. Google Colab)."""
+    import base64
+    import io
+    import os
+
+    import requests
+
+    if not images:
+        return []
+
+    resolved_url = (remote_url or os.environ.get("REMOTE_OCR_URL") or "").strip()
+    if not resolved_url:
+        try:
+            from ui.settings_manager import get_saved_settings
+
+            saved = get_saved_settings()
+            resolved_url = (
+                str(saved.get("remote_ocr_url") or "").strip()
+                or str(saved.get("remote_lama_url") or "").strip()
+            )
+        except Exception:
+            resolved_url = ""
+
+    resolved_url = resolved_url.rstrip("/")
+    if not resolved_url:
+        log_message(
+            "[Remote OCR Error] remote_ocr_url / remote_lama_url belum diisi di config.json.",
+            always_print=True,
+        )
+        return ["[OCR FAILED]"] * len(images)
+
+    log_message(
+        f"[Remote OCR] Processing {len(images)} crops via {resolved_url} (lang={source_language})...",
+        always_print=True,
+    )
+
+    encoded_images = []
+    for img in images:
+        if img is None:
+            encoded_images.append("")
+            continue
+        buf = io.BytesIO()
+        img.convert("RGB").save(buf, format="PNG")
+        encoded_images.append(base64.b64encode(buf.getvalue()).decode("ascii"))
+
+    try:
+        resp = requests.post(
+            f"{resolved_url}/ocr",
+            json={
+                "images": encoded_images,
+                "source_language": source_language or "Auto",
+            },
+            timeout=60,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        texts = data.get("texts")
+        if isinstance(texts, list) and len(texts) == len(images):
+            detected_lang = data.get("detected_language")
+            if detected_lang:
+                log_message(
+                    f"[Remote OCR] Auto-detected language: {detected_lang}",
+                    always_print=True,
+                )
+            return [str(t or "").strip() for t in texts]
+        log_message("[Remote OCR Error] Unexpected response format.", always_print=True)
+    except Exception as e:
+        log_message(f"[Remote OCR Exception] {e}", always_print=True)
+
+    return ["[OCR FAILED]"] * len(images)
+
+
 def extract_text_with_manga_ocr(
     images: list[Image.Image], verbose: bool = False
 ) -> list[str]:

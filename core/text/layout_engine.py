@@ -477,7 +477,8 @@ def check_fit(
                 metrics,
             )
 
-        # Respect explicit newlines as hard line breaks
+        # Respect explicit newlines as hard line breaks, but fallback to dynamic wrapping
+        # if the explicit lines do not fit within the bubble bounds.
         if "\n" in text:
             explicit_lines = text.split("\n")
             current_max_line_width = 0.0
@@ -506,7 +507,8 @@ def check_fit(
                     "line_height": single_line_height,
                     "block_height": total_block_height,
                 }
-            return None
+            # Fallback to dynamic word-wrap instead of returning None and dropping text
+            text = " ".join(text.split())
 
         tokens: list[tuple[str, bool]] = tokenize_styled_text(
             text, detach_trailing_punctuation
@@ -839,6 +841,28 @@ def find_optimal_layout(
                     detach_trailing_punctuation,
                     vertical_stack,
                 )
+
+                # Fallback: if text with explicit newlines failed to fit, try normalized text
+                if fit_data is None and "\n" in clean_text:
+                    fit_data = check_fit(
+                        mid,
+                        " ".join(clean_text.split()),
+                        current_width_attempt,
+                        max_render_height,
+                        regular_hb_face,
+                        regular_typeface,
+                        loaded_hb_faces,
+                        features_to_enable,
+                        line_spacing_mult,
+                        hyphenate_before_scaling,
+                        hyphen_penalty,
+                        hyphenation_min_word_length,
+                        badness_exponent,
+                        word_width_cache,
+                        verbose,
+                        detach_trailing_punctuation,
+                        vertical_stack,
+                    )
 
                 if fit_data is None:
                     # Squeezing narrower won't help (only makes it taller)

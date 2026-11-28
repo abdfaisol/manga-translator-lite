@@ -13,6 +13,11 @@ from utils.model_metadata import (
 )
 
 
+# finish_reason values that mean the model declined the request rather than failed.
+REFUSAL_FINISH_REASONS = frozenset(
+    {"prohibited_content", "content_filter", "safety", "recitation"}
+)
+
 def build_openai_compatible_url(base_url: str, model_name: str | None = None) -> str:
     """Builds the full chat completions URL for generic or Azure OpenAI endpoints."""
     if not base_url:
@@ -246,7 +251,27 @@ def call_openai_compatible_endpoint(
                     message = choice.get("message")
                     if message and "content" in message:
                         content = message["content"]
-                        return content.strip() if content else ""
+                        if content:
+                            return content.strip()
+                        # If content is empty because reasoning tokens exhausted max_tokens
+                        if finish_reason == "length":
+                            reasoning = message.get("reasoning_content") or message.get("reasoning")
+                            usage_info = result.get("usage", {})
+                            raise TranslationError(
+                                f"[OI]-Compatible model ran out of tokens (finish_reason='length', "
+                                f"completion_tokens={usage_info.get('completion_tokens')}). "
+                                f"The model consumed tokens for thinking/reasoning before writing content. "
+                                f"Increase 'max_tokens' (e.g. 8192 or 16384) in config."
+                            )
+                        # 200 OK + empty content + a refusal reason means the model
+                        # declined the page. Reporting that as "Empty response" sent
+                        # users hunting for a network bug, so name the real cause.
+                        if finish_reason in REFUSAL_FINISH_REASONS:
+                            raise TranslationError(
+                                "[OI]-Compatible model refused the request "
+                                f"({finish_reason}). Try a different model or provider."
+                            )
+                        return ""
                     else:
                         log_message(
                             f"No message content in response. Finish reason: {finish_reason}",
@@ -278,6 +303,23 @@ def call_openai_compatible_endpoint(
         except requests.exceptions.HTTPError as e:
             status_code = e.response.status_code
             error_text = e.response.text[:500]
+
+            if (
+                status_code == 400
+                and image_parts
+                and ("multimodal" in error_text.lower() or "image" in error_text.lower())
+            ):
+                log_message(
+                    "Model does not support multimodal images; retrying text-only.",
+                    always_print=True,
+                )
+                image_parts = []
+                for msg in payload.get("messages", []):
+                    if msg.get("role") == "user" and isinstance(msg.get("content"), list):
+                        msg["content"] = [
+                            c for c in msg["content"] if c.get("type") == "text"
+                        ]
+                continue
 
             if status_code == 429 and attempt < max_retries:
                 log_message(

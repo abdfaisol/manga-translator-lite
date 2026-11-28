@@ -34,6 +34,56 @@ from utils.endpoints import (
 )
 from utils.exceptions import TranslationError
 from utils.logging import log_message
+
+
+def _translate_with_google_fallback(
+    texts: list[str],
+    target_language: str,
+    verbose: bool = False,
+) -> list[str]:
+    """Fallback translator using Google Translate Web API (no credentials/GPU required)."""
+    import urllib.parse
+    import urllib.request
+
+    lang_map = {
+        "Indonesian": "id",
+        "English": "en",
+        "Spanish": "es",
+        "French": "fr",
+        "German": "de",
+        "Russian": "ru",
+        "Portuguese": "pt",
+        "Italian": "it",
+        "Vietnamese": "vi",
+        "Thai": "th",
+        "Chinese (Simplified)": "zh-CN",
+        "Chinese (Traditional)": "zh-TW",
+        "Korean": "ko",
+        "Japanese": "ja",
+    }
+    target_code = lang_map.get(target_language, "id")
+    results = []
+    log_message(
+        f"[Google Translate Fallback] Translating {len(texts)} items via Google Translate...",
+        always_print=True,
+    )
+
+    for item in texts:
+        if not item or item.strip() == "[OCR FAILED]":
+            results.append(item)
+            continue
+        try:
+            url = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={target_code}&dt=t&q={urllib.parse.quote(item)}"
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                translated = "".join([part[0] for part in data[0] if part[0]])
+                results.append(translated.strip() if translated else item)
+        except Exception as e:
+            log_message(f"[Google Translate Fallback Error] {e}", verbose=verbose)
+            results.append(item)
+
+    return results
 from utils.model_metadata import (
     anthropic_model_flags,
     get_max_tokens_cap,
@@ -479,7 +529,8 @@ Example format:
     elif mode == "two-step":
         output_schema = f"""
 ## OUTPUT SCHEMA
-Output a single numbered list matching the input numbers (1 to N). Each entry must contain only the translated text.
+Output a single numbered list matching the input numbers (1 to N).
+Each entry MUST be formatted strictly on a single line (do NOT add manual line breaks or newlines within a single entry). Each entry must contain only the translated text.
 Do not output markdown codeblocks, notes, or explanations.
 
 Example format:
@@ -1474,9 +1525,11 @@ def _parse_llm_response_unified(
         )
         log_message(f"Raw response:\n---\n{response_text}\n---", always_print=True)
 
-        # Pattern matches "1: text" or "1. text" or "1 text" etc.
+        # Pattern matches "1: text" or "1. text" up to the next number marker or end of string.
+        # [ \t]* after ":" prevents an empty line (e.g. "1:\n2: foo") from consuming the next item's number.
+        # \Z is used instead of $ so MULTILINE does not prematurely stop at single newlines within an item.
         pattern = re.compile(
-            r'^\s*(\d+)\s*[:.]\s*"?\s*(.*?)\s*"?\s*(?=\s*\n\s*\d+\s*[:.]|\s*$)',
+            r'^[ \t]*(\d+)[ \t]*[:.][ \t]*"?[ \t]*(.*?)[ \t]*"?[ \t]*(?=\n[ \t]*\d+[ \t]*[:.]|\Z)',
             re.MULTILINE | re.DOTALL,
         )
 
@@ -1487,7 +1540,8 @@ def _parse_llm_response_unified(
             try:
                 num = int(num_str)
                 if 1 <= num <= total_elements:
-                    result_dict[num] = text.strip()
+                    cleaned_item_text = " ".join(text.split())
+                    result_dict[num] = cleaned_item_text
             except ValueError:
                 continue
 
@@ -2287,7 +2341,18 @@ Transcribe the text in each image according to your transcription rules.
 
                 log_message("Starting OCR step", verbose=debug)
 
-                if ocr_engine == "manga-ocr":
+                if ocr_engine in ("google-cloud-vision", "google-vision", "vision"):
+                    from core.image.ocr_detection import extract_text_with_google_cloud_vision
+                    pil_images = _prepare_images_for_ocr(images_b64, verbose=debug)
+                    google_key = getattr(config, "google_api_key", None)
+                    extracted_texts = extract_text_with_google_cloud_vision(pil_images, api_key=google_key, verbose=debug)
+                elif ocr_engine == "remote-ocr":
+                    from core.image.ocr_detection import extract_text_with_remote_ocr
+                    pil_images = _prepare_images_for_ocr(images_b64, verbose=debug)
+                    extracted_texts = extract_text_with_remote_ocr(
+                        pil_images, source_language=input_language, verbose=debug
+                    )
+                elif ocr_engine == "manga-ocr":
                     extracted_texts = _perform_manga_ocr(
                         images_b64,
                         bubble_metadata,
@@ -2327,35 +2392,55 @@ Transcribe the text in each image according to your transcription rules.
                 # A refused/timed-out crop (safety filter, 504) leaves a hole,
                 # but the page's other items reveal the script. Retry just the
                 # holes with the matching offline engine.
-                extracted_texts = retry_failed_ocr_locally(
-                    _prepare_images_for_ocr(images_b64, verbose=debug),
-                    extracted_texts,
-                    source_language=input_language,
-                    primary_engine=ocr_engine,
-                    verbose=debug,
-                )
+                # Skip local retry when using cloud vision or remote OCR to keep it fast without loading heavy local models.
+                if ocr_engine not in ("google-cloud-vision", "google-vision", "vision", "remote-ocr"):
+                    extracted_texts = retry_failed_ocr_locally(
+                        _prepare_images_for_ocr(images_b64, verbose=debug),
+                        extracted_texts,
+                        source_language=input_language,
+                        primary_engine=ocr_engine,
+                        verbose=debug,
+                    )
 
             log_message("Starting translation step", verbose=debug)
 
             formatted_texts = []
             ocr_failed_indices = set()
+            active_indices = []
+            active_texts = []
             for i, text in enumerate(extracted_texts):
-                if f"[{provider}-OCR:" in text or text == "[OCR FAILED]":
+                stripped_t = (text or "").strip()
+                if (
+                    not stripped_t
+                    or f"[{provider}-OCR:" in stripped_t
+                    or stripped_t.upper() == "[OCR FAILED]"
+                ):
                     formatted_texts.append("[OCR FAILED]")
                     ocr_failed_indices.add(i)
                 else:
-                    formatted_texts.append(text)
+                    formatted_texts.append(stripped_t)
+                    active_indices.append(i)
+                    active_texts.append(stripped_t)
+
+            if not active_texts:
+                log_message("All OCR items are empty/failed; skipping LLM call.", always_print=True)
+                combined_results = ["[OCR FAILED]"] * total_elements
+                if ocr_texts_output is not None:
+                    ocr_texts_output.extend(extracted_texts)
+                return combined_results
 
             ocr_input_section = """
 ## INPUT DATA
 """
-            for i, text in enumerate(formatted_texts):
-                ocr_input_section += f"{i + 1}: {text}\n"
+            for idx_active, text in enumerate(active_texts):
+                ocr_input_section += f"{idx_active + 1}: {text}\n"
+
+            active_count = len(active_texts)
 
             full_page_context = (
                 "A full-page image is also provided for visual and narrative context."
                 if (
-                    ocr_engine not in ("manga-ocr", "paddleocr-vl-1.6", "rapidocr")
+                    ocr_engine not in ("manga-ocr", "paddleocr-vl-1.6", "rapidocr", "remote-ocr")
                     and config.send_full_page_context
                     and full_image_b64
                 )
@@ -2374,7 +2459,7 @@ Transcribe the text in each image according to your transcription rules.
 
             translation_prompt = f"""
 ## CONTEXT
-You have been provided with a list of {total_elements} transcribed text segments from a manga page. {full_page_context}{previous_page_context}
+You have been provided with a list of {active_count} transcribed text segments from a manga page. {full_page_context}{previous_page_context}
 {context_hints}
 {previous_text_section}
 {ocr_input_section}
@@ -2386,7 +2471,7 @@ The target language is {output_language}. Use the appropriate translation approa
 
             translation_parts = []
             if (
-                ocr_engine not in ("manga-ocr", "paddleocr-vl-1.6", "rapidocr")
+                ocr_engine not in ("manga-ocr", "paddleocr-vl-1.6", "rapidocr", "remote-ocr")
                 and config.send_full_page_context
                 and full_image_b64
             ):
@@ -2426,7 +2511,7 @@ The target language is {output_language}. Use the appropriate translation approa
                     output_language,
                     config.special_instructions,
                 )
-                translation_prompt = _build_rosetta_source_prompt(formatted_texts)
+                translation_prompt = _build_rosetta_source_prompt(active_texts)
                 translation_parts = []  # text-only model, no image parts
             elif use_hy_mt2:
                 log_message(
@@ -2436,7 +2521,7 @@ The target language is {output_language}. Use the appropriate translation approa
                 translation_system = None
                 translation_prompt = _build_hy_mt2_prompt(
                     output_language,
-                    formatted_texts,
+                    active_texts,
                     config.special_instructions,
                 )
                 translation_parts = []
@@ -2451,54 +2536,67 @@ The target language is {output_language}. Use the appropriate translation approa
                     ocr_correction=getattr(config, "ocr_correction", False),
                     input_language=input_language,
                 )
-            translation_response_text = _call_llm_endpoint(
-                config,
-                translation_parts,
-                translation_prompt,
-                debug,
-                system_prompt=translation_system,
-                prompt_cache_key=session_prompt_cache_key,
-            )
+            try:
+                translation_response_text = _call_llm_endpoint(
+                    config,
+                    translation_parts,
+                    translation_prompt,
+                    debug,
+                    system_prompt=translation_system,
+                    prompt_cache_key=session_prompt_cache_key,
+                )
+            except Exception as e_llm:
+                log_message(f"LLM translation endpoint call error: {e_llm}", always_print=True)
+                translation_response_text = None
             if use_rosetta or use_hy_mt2:
-                final_translations = _parse_rosetta_response(
-                    translation_response_text,
-                    total_elements,
-                    provider + "-Translate",
-                    debug,
-                )
+                try:
+                    active_translations = _parse_rosetta_response(
+                        translation_response_text,
+                        active_count,
+                        provider + "-Translate",
+                        debug,
+                    )
+                except Exception as e_parse:
+                    log_message(f"Parser error: {e_parse}", always_print=True)
+                    active_translations = None
             else:
-                final_translations = _parse_llm_response_unified(
-                    translation_response_text,
-                    total_elements,
-                    provider + "-Translate",
-                    debug,
-                )
+                try:
+                    active_translations = _parse_llm_response_unified(
+                        translation_response_text,
+                        active_count,
+                        provider + "-Translate",
+                        debug,
+                    )
+                except Exception as e_parse:
+                    log_message(f"Parser error: {e_parse}", always_print=True)
+                    active_translations = None
 
-            if final_translations is None:
-                log_message("Translation API call failed", always_print=True)
-                combined_results = []
-                for i in range(total_elements):
-                    if i in ocr_failed_indices:
-                        combined_results.append(f"[{provider}: OCR Failed]")
-                    else:
-                        combined_results.append(f"[{provider}: Translation failed]")
-                if ocr_texts_output is not None:
-                    ocr_texts_output.extend(extracted_texts)
-                return combined_results
-
-            combined_results = []
-            for i in range(total_elements):
-                if i in ocr_failed_indices:
-                    if final_translations[i] == "[OCR FAILED]":
-                        combined_results.append("[OCR FAILED]")
-                    else:
-                        log_message(
-                            f"Element {i + 1}: LLM ignored OCR failure instruction",
-                            verbose=debug,
-                        )
-                        combined_results.append("[OCR FAILED]")
+            if active_translations is None:
+                if getattr(config, "fallback_to_google_translate", True):
+                    log_message(
+                        "[Fallback Triggered] LLM call failed or returned empty response. Falling back to Google Translate...",
+                        always_print=True,
+                    )
+                    active_translations = _translate_with_google_fallback(
+                        active_texts,
+                        output_language,
+                        verbose=debug,
+                    )
                 else:
-                    combined_results.append(final_translations[i])
+                    log_message("Translation API call failed (fallback disabled)", always_print=True)
+                    combined_results = []
+                    for i in range(total_elements):
+                        if i in ocr_failed_indices:
+                            combined_results.append(f"[{provider}: OCR Failed]")
+                        else:
+                            combined_results.append(f"[{provider}: Translation failed]")
+                    if ocr_texts_output is not None:
+                        ocr_texts_output.extend(extracted_texts)
+                    return combined_results
+
+            combined_results = ["[OCR FAILED]"] * total_elements
+            for k, orig_idx in enumerate(active_indices):
+                combined_results[orig_idx] = active_translations[k]
 
             cache.set_translation(
                 cache_key, combined_results, ocr_texts=extracted_texts

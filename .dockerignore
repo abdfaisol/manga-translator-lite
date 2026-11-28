@@ -1,0 +1,12 @@
+.git
+.github
+venv
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+*.log
+output/
+sample/
+.DS_Store
+Thumbs.db

@@ -64,6 +64,24 @@ if TYPE_CHECKING:
     from ui.cancellation import CancellationManager
 
 
+# Translation errors matching these substrings mean every bubble will fail, so they
+# must propagate to the caller instead of being swapped for a per-bubble placeholder.
+CRITICAL_TRANSLATION_ERROR_TOKENS = (
+    "429",
+    "rate limit",
+    "rate-limit",
+    "auth",
+    "unauthorized",
+    "forbidden",
+    "payment",
+    "quota",
+    "empty response",
+    "api failed",
+    # Provider-side refusals (e.g. finish_reason "prohibited_content"); retrying or
+    # re-labeling them per bubble hides the real cause behind "All bubbles failed."
+    "refused",
+)
+
 ENABLE_COMPONENT_ORDER_DEBUG = False
 PREVIOUS_CONTEXT_CACHE_MAX_SIZE = 32
 NATURAL_SORT_TOKEN_RE = re.compile(r"(\d+)")
@@ -881,8 +899,20 @@ def simulate_mask_and_ocr(
             f"(source language: {source_language or 'unknown'})...",
             always_print=True,
         )
+        t_ocr_start = time.time()
         try:
-            if ocr_engine == "manga-ocr":
+            if ocr_engine in ("google-cloud-vision", "google-vision", "vision"):
+                from core.image.ocr_detection import extract_text_with_google_cloud_vision
+
+                google_key = getattr(config.translation, "google_api_key", None)
+                ocr_texts = extract_text_with_google_cloud_vision(crops, api_key=google_key, verbose=verbose)
+            elif ocr_engine == "remote-ocr":
+                from core.image.ocr_detection import extract_text_with_remote_ocr
+
+                ocr_texts = extract_text_with_remote_ocr(
+                    crops, source_language=source_language, verbose=verbose
+                )
+            elif ocr_engine == "manga-ocr":
                 from core.image.ocr_detection import extract_text_with_manga_ocr
 
                 ocr_texts = extract_text_with_manga_ocr(crops, verbose=verbose)
@@ -906,21 +936,24 @@ def simulate_mask_and_ocr(
                 ocr_texts = perform_llm_ocr_on_images(
                     config.translation, crops, debug=verbose
                 )
+            log_message(f"[Timer] OCR ({ocr_engine}) completed in {time.time() - t_ocr_start:.2f}s", always_print=True)
         except Exception as e:
             log_message(f"Simulation OCR error: {e}", always_print=True)
             ocr_texts = [f"[OCR Error: {e}]"] * len(crops)
 
         # LLM refusals/timeouts leave holes; the rest of the page reveals the
         # script, so retry only those crops with the matching offline engine.
-        from core.services.translation import retry_failed_ocr_locally
+        # Skip local retry when using cloud vision or remote OCR to avoid loading heavy local CPU models.
+        if ocr_engine not in ("google-cloud-vision", "google-vision", "vision", "remote-ocr"):
+            from core.services.translation import retry_failed_ocr_locally
 
-        ocr_texts = retry_failed_ocr_locally(
-            crops,
-            ocr_texts,
-            source_language=source_language,
-            primary_engine=ocr_engine,
-            verbose=verbose,
-        )
+            ocr_texts = retry_failed_ocr_locally(
+                crops,
+                ocr_texts,
+                source_language=source_language,
+                primary_engine=ocr_engine,
+                verbose=verbose,
+            )
     else:
         ocr_texts = ["(OCR skipped)"] * len(crops)
 
@@ -1762,6 +1795,34 @@ def translate_and_render(
                 translated_texts = []
                 current_ocr_texts: list[str] = []
                 _provider_tag = f"[{config.translation.provider}:"
+                _provider_translate_tag = f"[{config.translation.provider}-"
+
+                def _is_invalid_translation(val: str | None) -> bool:
+                    s = (val or "").strip()
+                    if not s:
+                        return True
+                    up = s.upper()
+                    if up in ("[OCR FAILED]", "[EMPTY RESPONSE / NO CONTENT]"):
+                        return True
+                    if any(
+                        tok in up
+                        for tok in (
+                            ": OCR FAILED]",
+                            ": MISSING ITEM ",
+                            ": PARSE ERROR]",
+                            ": TRANSLATION FAILED]",
+                            "[OCR ERROR",
+                        )
+                    ):
+                        return True
+                    return s.startswith(
+                        (
+                            "API Error",
+                            "[Translation Error",
+                            _provider_tag,
+                            _provider_translate_tag,
+                        )
+                    )
 
                 def _run_deferred_inpaint_and_clean():
                     page_image = pil_image_processed
@@ -1871,6 +1932,7 @@ def translate_and_render(
                             "Running LLM translation concurrently with inpainting",
                             always_print=True,
                         )
+                        t_overlap_start = time.time()
                         with ThreadPoolExecutor(max_workers=2) as overlap_executor:
                             inpaint_future = overlap_executor.submit(
                                 _run_deferred_inpaint_and_clean
@@ -1885,6 +1947,7 @@ def translate_and_render(
                                     cleaned_image_cv,
                                     processed_bubbles_info,
                                 ) = inpaint_future.result()
+                                log_message(f"[Timer] Inpainting/Redraw completed in {time.time() - t_overlap_start:.2f}s", always_print=True)
                             except Exception:
                                 translate_future.cancel()
                                 raise
@@ -1900,23 +1963,15 @@ def translate_and_render(
                                 translated_texts, current_ocr_texts = (
                                     translate_future.result()
                                 )
+                                log_message(f"[Timer] LLM Translation completed in {time.time() - t_overlap_start:.2f}s", always_print=True)
                                 if current_ocr_texts and ocr_texts_out is not None:
                                     ocr_texts_out.extend(current_ocr_texts)
                             except TranslationError as e:
                                 error_str = str(e).lower()
-                                critical_tokens = (
-                                    "429",
-                                    "rate limit",
-                                    "rate-limit",
-                                    "auth",
-                                    "unauthorized",
-                                    "forbidden",
-                                    "payment",
-                                    "quota",
-                                    "empty response",
-                                    "api failed",
-                                )
-                                if any(token in error_str for token in critical_tokens):
+                                if any(
+                                    token in error_str
+                                    for token in CRITICAL_TRANSLATION_ERROR_TOKENS
+                                ):
                                     raise
 
                                 log_message(
@@ -1935,17 +1990,7 @@ def translate_and_render(
                                 ]
 
                         valid_translations = [
-                            t
-                            for t in translated_texts
-                            if t
-                            and not t.startswith("[Translation Error")
-                            and not t.startswith("API Error")
-                            and not t.startswith(_provider_tag)
-                            and t.strip()
-                            not in {
-                                "[OCR FAILED]",
-                                "[Empty response / no content]",
-                            }
+                            t for t in translated_texts if not _is_invalid_translation(t)
                         ]
 
                         if bubble_images_b64 and not valid_translations:
@@ -1957,19 +2002,10 @@ def translate_and_render(
                                 ocr_texts_out.extend(current_ocr_texts)
                         except TranslationError as e:
                             error_str = str(e).lower()
-                            critical_tokens = (
-                                "429",
-                                "rate limit",
-                                "rate-limit",
-                                "auth",
-                                "unauthorized",
-                                "forbidden",
-                                "payment",
-                                "quota",
-                                "empty response",
-                                "api failed",
-                            )
-                            if any(token in error_str for token in critical_tokens):
+                            if any(
+                                token in error_str
+                                for token in CRITICAL_TRANSLATION_ERROR_TOKENS
+                            ):
                                 raise
 
                             log_message(f"Translation failed: {e}", always_print=True)
@@ -1986,17 +2022,7 @@ def translate_and_render(
                             ]
 
                         valid_translations = [
-                            t
-                            for t in translated_texts
-                            if t
-                            and not t.startswith("[Translation Error")
-                            and not t.startswith("API Error")
-                            and not t.startswith(_provider_tag)
-                            and t.strip()
-                            not in {
-                                "[OCR FAILED]",
-                                "[Empty response / no content]",
-                            }
+                            t for t in translated_texts if not _is_invalid_translation(t)
                         ]
 
                         if bubble_images_b64 and not valid_translations:
@@ -2055,7 +2081,7 @@ def translate_and_render(
                             and (ocr_text.lower() == trimmed_text.lower() or ocr_text == text.strip())
                         )
 
-                        if is_ocr_failed or is_identical:
+                        if is_ocr_failed or is_identical or _is_invalid_translation(text):
                             # Crop from the pristine page: cached crops may be upscaled
                             # or re-encoded, which would paste a mismatched patch.
                             source_img = (
@@ -2093,20 +2119,9 @@ def translate_and_render(
                         if is_ocr_failed:
                             continue
 
-                        if (
-                            not text
-                            or text.startswith(
-                                (
-                                    "API Error",
-                                    "[Translation Error]",
-                                    "[Translation Error:",
-                                    _provider_tag,
-                                )
-                            )
-                            or trimmed_text in invalid_translation_values
-                        ):
+                        if _is_invalid_translation(text) or trimmed_text in invalid_translation_values:
                             log_message(
-                                f"Skipping {entry_type} {bbox} - invalid translation",
+                                f"Skipping {entry_type} {bbox} - invalid translation ({trimmed_text[:40]})",
                                 verbose=verbose,
                             )
                             continue

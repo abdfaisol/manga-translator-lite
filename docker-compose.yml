@@ -1,0 +1,21 @@
+version: '3.8'
+
+services:
+  manga-translator-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: manga-translator-api
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      - LOCALAPPDATA=/root/.local/share
+      - MANGA_API_MAX_CONCURRENT=2
+      - OPENBLAS_NUM_THREADS=4
+    volumes:
+      # Mount folder models dan fonts agar tidak perlu download ulang setiap rebuild
+      - ./models:/app/models
+      - ./fonts:/app/fonts
+      # Mount konfigurasi aplikasi (agar setting 9router & optimasi vision langsung terbaca)
+      - ${USERPROFILE}/AppData/Local/MangaTranslator:/root/.local/share/MangaTranslator

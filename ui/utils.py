@@ -1082,7 +1082,9 @@ def update_translation_ui(
         else (models[0] if models else None)
     )
 
-    google_visible_update = gr.update(visible=(provider == "Google"))
+    google_visible_update = gr.update(
+        visible=(provider == "Google" or ocr_method == "google-cloud-vision")
+    )
     openai_visible_update = gr.update(visible=(provider == "OpenAI"))
     anthropic_visible_update = gr.update(visible=(provider == "Anthropic"))
     xai_visible_update = gr.update(visible=(provider == "SpaceXAI"))
@@ -1560,7 +1562,7 @@ def fetch_and_update_openrouter_models(
             output_modalities = []
         output_modalities_lc = [str(m).lower() for m in output_modalities]
 
-        if ocr_method in ("manga-ocr", "paddleocr-vl-1.6", "rapidocr"):
+        if ocr_method in ("remote-ocr", "google-cloud-vision", "manga-ocr", "paddleocr-vl-1.6", "rapidocr"):
             # For local OCR: require text input and text output
             if "text" in input_modalities_lc and "text" in output_modalities_lc:
                 filtered_models.append(model["id"])

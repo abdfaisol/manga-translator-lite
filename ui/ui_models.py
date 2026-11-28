@@ -87,7 +87,8 @@ class UITranslationLLMSettings:
     ero_doujinshi_mode: bool = False
     ocr_correction: bool = False
     force_cache_translations: bool = False
-    ocr_method: str = "LLM"  # "LLM", "Auto", "manga-ocr", "paddleocr-vl-1.6", or "rapidocr"
+    fallback_to_google_translate: bool = True
+    ocr_method: str = "LLM"  # "remote-ocr", "google-cloud-vision", "LLM", "Auto", "manga-ocr", "paddleocr-vl-1.6", or "rapidocr"
 
 
 @dataclass
@@ -288,6 +289,7 @@ class UIConfigState:
             "max_tokens": self.llm_settings.max_tokens,
             "translation_mode": self.llm_settings.translation_mode,
             "ocr_method": self.llm_settings.ocr_method,
+            "fallback_to_google_translate": getattr(self.llm_settings, "fallback_to_google_translate", True),
             "send_full_page_context": self.llm_settings.send_full_page_context,
             "whiteout_conjoined_bubbles": self.llm_settings.whiteout_conjoined_bubbles,
             "upscale_method": self.llm_settings.upscale_method,
@@ -631,6 +633,10 @@ class UIConfigState:
                     "translation_mode", defaults["translation_mode"]
                 ),
                 ocr_method=data.get("ocr_method", defaults.get("ocr_method", "LLM")),
+                fallback_to_google_translate=data.get(
+                    "fallback_to_google_translate",
+                    defaults.get("fallback_to_google_translate", True),
+                ),
                 reading_direction=data.get(
                     "reading_direction", defaults["reading_direction"]
                 ),
@@ -868,6 +874,7 @@ def map_ui_to_backend_config(
         reading_direction=ui_state.llm_settings.reading_direction,
         translation_mode=ui_state.llm_settings.translation_mode,
         ocr_method=ui_state.llm_settings.ocr_method,
+        fallback_to_google_translate=getattr(ui_state.llm_settings, "fallback_to_google_translate", True),
         enable_web_search=ui_state.general.enable_web_search,
         enable_code_execution=ui_state.general.enable_code_execution,
         use_custom_sampling=ui_state.general.use_custom_sampling,

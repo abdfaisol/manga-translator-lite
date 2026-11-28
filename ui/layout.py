@@ -963,6 +963,8 @@ def create_layout(
                             )
                             ocr_method_radio = gr.Radio(
                                 choices=[
+                                    "remote-ocr",
+                                    "google-cloud-vision",
                                     "LLM",
                                     "Auto",
                                     "manga-ocr",
@@ -1051,14 +1053,14 @@ def create_layout(
                                 value=initial_provider_value,
                             )
                             google_api_key = gr.Textbox(
-                                label="Google AI Studio API Key",
-                                placeholder="Enter Google AI Studio API key (starts with AI... / AQ...)",
+                                label="Google AI Studio / Cloud Vision API Key",
+                                placeholder="Enter Google API key (starts with AI...)",
                                 type="password",
                                 value=saved_settings.get("google_api_key", ""),
                                 show_copy_button=False,
-                                visible=(config_initial_provider == "Google"),
+                                visible=(config_initial_provider == "Google" or initial_ocr_method == "google-cloud-vision"),
                                 elem_id="google_api_key",
-                                info="Stored locally. Or set via GOOGLE_API_KEY / GEMINI_API_KEY env var.",
+                                info="Digunakan untuk Google Provider atau Google Cloud Vision OCR. Stored locally / env GOOGLE_API_KEY.",
                             )
                             openai_api_key = gr.Textbox(
                                 label="OpenAI API Key",
@@ -1952,6 +1954,7 @@ def create_layout(
                                         "flux_klein_4b",
                                     ),
                                     choices=[
+                                        ("LaMa (Fast AI)", "lama"),
                                         ("Flux.2 Klein 9B", "flux_klein_9b"),
                                         ("Flux.2 Klein 4B", "flux_klein_4b"),
                                         ("Flux.1 Kontext (12B)", "flux_kontext"),
@@ -1960,8 +1963,8 @@ def create_layout(
                                     ],
                                     label="Inpainting Method",
                                     info=(
-                                        "Klein models are newer, but may introduce minor color "
-                                        "shifts. Kontext does not shift colors, but is more dated."
+                                        "LaMa adalah AI inpainting ringan & bersih untuk manga di CPU. "
+                                        "Klein/Kontext butuh GPU. OpenCV cepat tapi bisa blur."
                                     ),
                                 )
                                 _initial_method = saved_settings.get(

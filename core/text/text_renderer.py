@@ -42,21 +42,9 @@ def _should_try_auto_vertical_text(
     max_render_width: float,
     max_render_height: float,
 ) -> bool:
-    if max_render_width <= 0 or max_render_height <= 0:
-        return False
-    if max_render_height / max_render_width < AUTO_VERTICAL_MIN_ASPECT_RATIO:
-        return False
-
-    plain_text = _plain_text_for_layout_policy(text).strip()
-    if not plain_text or is_rtl_script(plain_text):
-        return False
-
-    non_space_chars = sum(1 for ch in plain_text if not ch.isspace())
-    word_count = len(plain_text.split())
-    return (
-        non_space_chars <= AUTO_VERTICAL_MAX_CHARS
-        and word_count <= AUTO_VERTICAL_MAX_WORDS
-    )
+    # Disable auto vertical stacking for Latin/Indonesian scripts
+    # (avoid weird single-character vertical stacking like K-A-T-A-N-Y-A)
+    return False
 
 
 def _auto_vertical_layout_is_better(

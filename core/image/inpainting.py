@@ -1669,8 +1669,65 @@ _lama_lock = threading.Lock()
 # and cap the working resolution; a full page costs minutes instead of seconds.
 LAMA_MAX_WORK_DIM = 512
 
+
+def _resolve_remote_lama_url() -> str:
+    """Resolve optional remote LaMa server URL from env or saved config."""
+    import os
+
+    env_url = os.environ.get("REMOTE_LAMA_URL", "").strip()
+    if env_url:
+        return env_url.rstrip("/")
+    try:
+        from ui.settings_manager import get_saved_settings
+
+        cfg_url = str(get_saved_settings().get("remote_lama_url") or "").strip()
+        return cfg_url.rstrip("/")
+    except Exception:
+        return ""
+
+
+def _call_remote_lama(
+    work_img: Image.Image,
+    work_mask: Image.Image,
+    remote_url: str,
+    verbose: bool = False,
+) -> Image.Image | None:
+    """Send a cropped image + mask to a remote LaMa GPU server (e.g. Google Colab)."""
+    import io
+
+    import requests
+
+    img_buf = io.BytesIO()
+    work_img.save(img_buf, format="PNG")
+    mask_buf = io.BytesIO()
+    work_mask.save(mask_buf, format="PNG")
+
+    try:
+        resp = requests.post(
+            f"{remote_url}/inpaint",
+            files={
+                "image": ("image.png", img_buf.getvalue(), "image/png"),
+                "mask": ("mask.png", mask_buf.getvalue(), "image/png"),
+            },
+            timeout=20,
+        )
+        resp.raise_for_status()
+        out = Image.open(io.BytesIO(resp.content)).convert("RGB")
+        if verbose:
+            log_message(f"[Remote LaMa] Inpainted via {remote_url}", verbose=True)
+        return out
+    except Exception as e:
+        log_message(
+            f"[Remote LaMa] Failed ({e}); falling back to local CPU LaMa.",
+            always_print=True,
+        )
+        return None
+
+
 def lama_available() -> bool:
-    """True if simple-lama-inpainting can be imported."""
+    """True if remote LaMa is configured or simple-lama-inpainting can be imported."""
+    if _resolve_remote_lama_url():
+        return True
     try:
         import simple_lama_inpainting  # noqa: F401
     except Exception:
@@ -1680,26 +1737,13 @@ def lama_available() -> bool:
 def lama_inpaint(image: Image.Image, mask: np.ndarray, verbose: bool = False) -> Image.Image | None:
     """Content-aware redraw with LaMa (same engine as manga-image-translator).
 
-    Returns None if LaMa is unavailable so callers can fall back to cv2.inpaint.
+    Uses remote LaMa GPU server (e.g. Google Colab) when ``remote_lama_url`` is
+    configured, falling back to local SimpleLama or cv2.inpaint on failure.
     Preserves the source mode (alpha re-attached for RGBA/LA inputs).
     """
     m = np.asarray(mask, dtype=bool)
     if not m.any():
         return image
-    global _lama_model
-    try:
-        with _lama_lock:
-            if _lama_model is None:
-                from simple_lama_inpainting import SimpleLama
-
-                log_message("Loading LaMa inpainting model...", verbose=verbose)
-                # SimpleLama uses torch.jit.load internally; the deprecation warning is theirs.
-                with warnings.catch_warnings():
-                    warnings.filterwarnings("ignore", category=FutureWarning)
-                    _lama_model = SimpleLama(device=get_best_device())
-    except Exception as e:
-        log_message(f"LaMa unavailable ({e}); falling back to OpenCV inpaint.", always_print=True)
-        return None
 
     ys, xs = np.where(m)
     x0, x1 = int(xs.min()), int(xs.max()) + 1
@@ -1720,11 +1764,32 @@ def lama_inpaint(image: Image.Image, mask: np.ndarray, verbose: bool = False) ->
     else:
         work_img, work_mask = crop, crop_mask
 
-    try:
-        out = _lama_model(work_img, work_mask).convert("RGB")
-    except Exception as e:
-        log_message(f"LaMa inpaint failed ({e}); falling back to OpenCV inpaint.", always_print=True)
-        return None
+    out = None
+    remote_url = _resolve_remote_lama_url()
+    if remote_url:
+        out = _call_remote_lama(work_img, work_mask, remote_url, verbose=verbose)
+
+    if out is None:
+        global _lama_model
+        try:
+            with _lama_lock:
+                if _lama_model is None:
+                    from simple_lama_inpainting import SimpleLama
+
+                    log_message("Loading LaMa inpainting model...", verbose=verbose)
+                    # SimpleLama uses torch.jit.load internally; the deprecation warning is theirs.
+                    with warnings.catch_warnings():
+                        warnings.filterwarnings("ignore", category=FutureWarning)
+                        _lama_model = SimpleLama(device=get_best_device())
+        except Exception as e:
+            log_message(f"LaMa unavailable ({e}); falling back to OpenCV inpaint.", always_print=True)
+            return None
+
+        try:
+            out = _lama_model(work_img, work_mask).convert("RGB")
+        except Exception as e:
+            log_message(f"LaMa inpaint failed ({e}); falling back to OpenCV inpaint.", always_print=True)
+            return None
 
     # SimpleLama pads up to a multiple of 8 and never crops back.
     if out.size != work_img.size:

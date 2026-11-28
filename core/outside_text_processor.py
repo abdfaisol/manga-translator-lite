@@ -677,12 +677,16 @@ def _cv2_inpaint_fallback(image: Image.Image, mask: np.ndarray) -> Image.Image:
     Tries LaMa first (best quality, matches manga-image-translator), then falls
     back to OpenCV Telea if LaMa is unavailable or errors.
     """
+    import time
     m = np.asarray(mask, dtype=bool).astype(np.uint8) * 255
     if not m.any():
         return image
 
+    t0 = time.time()
     lama_result = lama_inpaint(image, np.asarray(mask, dtype=bool))
     if lama_result is not None:
+        duration = time.time() - t0
+        log_message(f"  [Timer] LaMa inpaint completed in {duration:.2f}s", always_print=True)
         return lama_result
 
     alpha = image.getchannel("A") if image.mode in ("RGBA", "LA") else None
@@ -691,6 +695,8 @@ def _cv2_inpaint_fallback(image: Image.Image, mask: np.ndarray) -> Image.Image:
     inpainted = cv2_to_pil(cv2.inpaint(pil_to_cv2(rgb), m, 3, cv2.INPAINT_TELEA))
     if alpha is not None:
         inpainted.putalpha(alpha)
+    duration = time.time() - t0
+    log_message(f"  [Timer] OpenCV Telea inpaint completed in {duration:.2f}s", always_print=True)
     return inpainted
 
 def _build_osb_simple_fill_mask(
@@ -914,7 +920,10 @@ def finish_outside_text_work(
                     verbose=verbose,
                 )
 
-        if inpainting_method == "none":
+        if inpainting_method == "lama":
+            inpainter = None
+            log_message("Using LaMa inpainting for text removal", always_print=True)
+        elif inpainting_method == "none":
             inpainter = None
             log_message(
                 "Using text background mode (no inpainting for non-solid regions)",
@@ -1478,7 +1487,10 @@ def finish_outside_text_work(
                                         detected_text_color
                                     )
 
-                                    force_fill = inpainting_method == "opencv"
+                                    # In ImageTrans-style inpainting: Do NOT force solid box fill when using opencv!
+                                    # Only do solid fill if the area actually has a truly solid flat background.
+                                    # This prevents destroying artwork, screentones, and textures with solid black/white boxes.
+                                    force_fill = False
 
                                     # Get expanded bounds for this group to check solid color and for cv2 fill
                                     p_x0, p_y0, p_x1, p_y1 = ox, oy, ox + ow, oy + oh
@@ -1784,12 +1796,13 @@ def finish_outside_text_work(
                             flux_fail_reason = f"Flux inpainting error: {e}"
 
                     if flux_failed:
-                        log_message(
-                            f"Flux failed for OSB region {i + 1}"
-                            + (f" ({flux_fail_reason})" if flux_fail_reason else "")
-                            + "; using redraw (LaMa/OpenCV)",
-                            always_print=True,
-                        )
+                        if inpainting_method != "lama":
+                            log_message(
+                                f"Flux failed for OSB region {i + 1}"
+                                + (f" ({flux_fail_reason})" if flux_fail_reason else "")
+                                + "; using redraw (LaMa/OpenCV)",
+                                always_print=True,
+                            )
                         current_image = apply_simple_fill(None, use_inpaint=True)
                         cv2_inpaints += 1
                         continue

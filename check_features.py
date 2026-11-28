@@ -202,6 +202,59 @@ try:
 except Exception as exc:  # noqa: BLE001
     check("clamp_settings tolerates a bare config", False, f"{type(exc).__name__}: {exc}")
 
+# A model refusal arrives as HTTP 200 + empty content. Reporting it as
+# "Empty response" sent us hunting for a network bug, so it must name the refusal.
+import utils.endpoints.openai_compatible as _oc
+from utils.exceptions import TranslationError
+
+class _RefusalResponse:
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return {
+            "choices": [
+                {
+                    "message": {"role": "assistant", "content": ""},
+                    "finish_reason": "prohibited_content",
+                }
+            ]
+        }
+
+_post, _oc.requests.post = _oc.requests.post, lambda *a, **kw: _RefusalResponse()
+try:
+    _oc.call_openai_compatible_endpoint(
+        base_url="https://example.invalid/v1",
+        api_key=None,
+        model_name="m",
+        parts=[{"text": "hi"}],
+        generation_config={},
+    )
+    check("model refusal is reported as a refusal", False, "no exception raised")
+except TranslationError as exc:
+    check("model refusal is reported as a refusal", "prohibited_content" in str(exc), str(exc))
+except Exception as exc:  # noqa: BLE001
+    check("model refusal is reported as a refusal", False, f"{type(exc).__name__}: {exc}")
+finally:
+    _oc.requests.post = _post
+
+# A refusal must survive the pipeline's per-bubble error filter, otherwise the
+# caller sees only "All bubbles failed." instead of the real reason.
+from core.pipeline import CRITICAL_TRANSLATION_ERROR_TOKENS
+
+check(
+    "pipeline treats provider refusals as critical",
+    "refused" in CRITICAL_TRANSLATION_ERROR_TOKENS,
+)
+_pipeline_src = (Path(__file__).parent / "core" / "pipeline.py").read_text(
+    encoding="utf-8"
+)
+check(
+    "pipeline keeps one critical-token list",
+    _pipeline_src.count("CRITICAL_TRANSLATION_ERROR_TOKENS") == 3,
+    _pipeline_src.count("CRITICAL_TRANSLATION_ERROR_TOKENS"),
+)
+
 # Both endpoints must hold a job slot while doing the heavy work, or a burst of
 # requests all runs at once and can OOM the whole process.
 check("api MAX_CONCURRENT >= 1", api.MAX_CONCURRENT >= 1, api.MAX_CONCURRENT)

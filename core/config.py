@@ -98,6 +98,7 @@ class TranslationConfig:
     ocr_correction: bool = False
     force_cache_translations: bool = False
     ocr_method: str = "LLM"  # "LLM", "manga-ocr", or "paddleocr-vl-1.6"
+    fallback_to_google_translate: bool = True
     request_coordinator: Any | None = None
 
 

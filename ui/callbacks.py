@@ -2830,7 +2830,7 @@ def handle_translation_mode_change(translation_mode: str, current_ocr_method: st
 
     is_two_step = translation_mode == "two-step"
     if translation_mode == "one-step":
-        if current_ocr_method in ("manga-ocr", "paddleocr-vl-1.6", "rapidocr", "Auto"):
+        if current_ocr_method in ("remote-ocr", "google-cloud-vision", "manga-ocr", "paddleocr-vl-1.6", "rapidocr", "Auto"):
             ocr_update = gr.update(value="LLM", interactive=False)
         else:
             ocr_update = gr.update(interactive=False)
