@@ -2404,12 +2404,21 @@ Transcribe the text in each image according to your transcription rules.
 
             log_message("Starting translation step", verbose=debug)
 
+            ocr_log_lines = []
+            for i, t in enumerate(extracted_texts):
+                one_line = " ".join((t or "").split())
+                ocr_log_lines.append(f"{i + 1}: {one_line if one_line else '[EMPTY]'}")
+            log_message(
+                "OCR Result:\n---\n" + "\n".join(ocr_log_lines) + "\n---",
+                always_print=True,
+            )
+
             formatted_texts = []
             ocr_failed_indices = set()
             active_indices = []
             active_texts = []
             for i, text in enumerate(extracted_texts):
-                stripped_t = (text or "").strip()
+                stripped_t = " ".join((text or "").split())
                 if (
                     not stripped_t
                     or f"[{provider}-OCR:" in stripped_t
