@@ -12,7 +12,7 @@ __pycache__/
 /deps/
 /tests/
 start-webui.bat
-start-webui.sh
+*.sh
 *.otf
 *.ttf
 *.pt
@@ -35,3 +35,24 @@ Thumbs.db
 *.egg-info/
 /sample
 /none
+colab_*
+
+# Credentials & local configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*secret*
+*credential*
+service-account*.json
+/config.json
+/config.yaml
+/config.yml
+/settings.json
+*.local.json
+*.local.yaml
+*.local.yml
+
